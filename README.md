@@ -32,7 +32,9 @@ in the browser in the first place.
   with its walkthrough, and I've added steps for sprinting and hunger.
 - **Multiplayer.** Open your world to friends from the pause menu and they join with a short code. You don't
   need a server or any port forwarding. Chat, commands, operators and command blocks all work, and you
-  can also join Beta 1.7.3 and Better than Adventure servers by address or by code.
+  can also join Beta 1.7.3 and Better than Adventure servers by address or by code. Nearby players can
+  talk with voice chat, OpenHouse players on Better than Adventure included, and you hear their custom
+  hurt sounds.
 - **A helper bot.** Type `/bot spawn` and tell it what you need, like `/bot get 64 planks` or
   `/bot get iron set`. It gathers, crafts and smelts everything itself (mod items too) and brings it back.
   It can also follow you, guard you, clear an area or dig a tunnel, and it comes along onto servers you

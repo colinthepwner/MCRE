@@ -1039,14 +1039,14 @@
                         case 'heading': out.push(line(['H', it.text])); break;
                         case 'input': out.push(line(['I', it.id, it.value || '', it.max || 32, it.filter || '', it.hint || '',
                             fl + (it.live ? 'l' : '') + (it.focus ? 'a' : '') + (it.wide ? 'w' : '')])); break;
-                        case 'toggle': out.push(line(['G', it.id, it.label, it.value ? 1 : 0, fl])); break;
+                        case 'toggle': out.push(line(['G', it.id, it.label, it.value ? 1 : 0, fl + (it.live ? 'l' : '')])); break;
                         case 'choice': {
                             var opts = (it.options || []).map(function (o) { return clean(o).replace(/\x1f/g, ''); });
                             var ix = Math.max(0, (it.options || []).indexOf(it.value));
-                            out.push(line(['C', it.id, it.label, ix, fl]) + '\t' + opts.join('\x1f'));
+                            out.push(line(['C', it.id, it.label, ix, fl + (it.live ? 'l' : '')]) + '\t' + opts.join('\x1f'));
                             break;
                         }
-                        case 'slider': out.push(line(['L', it.id, it.label, it.min, it.max, it.step || 0, it.value, fl])); break;
+                        case 'slider': out.push(line(['L', it.id, it.label, it.min, it.max, it.step || 0, it.value, fl + (it.live ? 'l' : '')])); break;
                         case 'key': out.push(line(['K', it.id, it.label, it.shown])); break;
                         case 'row': out.push(line(['R', it.id, it.title, it.sub || '', it.button || '', it.enabled === false ? 0 : 1])); break;
                         case 'device': out.push(line(['D', it.id, it.kind || 'phone', it.title, it.sub || '', it.button || '', it.enabled === false ? 0 : 1])); break;
@@ -1239,6 +1239,770 @@
         })();
 
         (function () {
+            var KEY = 'mcre-voice';
+            var DEF = { on: true, muted: false, mic: '', vol: 100, clean: true, echo: true, ptt: false, key: 'KeyM', pttKey: 'KeyV', hinted: false };
+            var HELLO = 0, UP = 1, DOWN = 2, STATE = 3, PROTO = 1;
+            var MIN_RMS = 130, HANG = 15, PREROLL = 4, TARGET = 3200, GMIN = 0.6, GMAX = 4, EASE = 0.04, KNEE = 24000;
+            var OPEN_FRAMES = 3, FAR_AREA = 35, OVER_ECHO = 3, OVER_ECHO_LAG = 2.5, HOLD_ECHO = 1.5, COUPLE_START = 0.5, COUPLE_N = 500, COUPLE_PCT = 0.3;
+            var LAG_HIST = 200, LAG_MAX = 35, LAG_EVERY = 25, LAG_CORR = 0.5;
+            var ONSET_ZCR = 0.15;
+            function zcr(f) { var n = 0; for (var i = 1; i < f.length; i++) if ((f[i] >= 0) !== (f[i - 1] >= 0)) n++; return n / f.length; }
+            var voiceTap = null, far_buf = null, far_inst = [], mic_inst = [], lag = -1, lag_n = 0;
+            function tap_rms(an) {
+                if (!an) return 0;
+                if (!far_buf || far_buf.length !== an.fftSize) far_buf = new Float32Array(an.fftSize);
+                an.getFloatTimeDomainData(far_buf);
+                var s = 0, n = Math.min(960, far_buf.length);
+                for (var i = far_buf.length - n; i < far_buf.length; i++) s += far_buf[i] * far_buf[i];
+                return Math.sqrt(s / n) * 32768;
+            }
+            function game_far(r) {
+                var v = 0;
+                try { v = Math.max(tap_rms(Module.mcGameTap), tap_rms(voiceTap)); } catch (e) { }
+                far_inst.push(v); mic_inst.push(r);
+                if (far_inst.length > LAG_HIST) { far_inst.shift(); mic_inst.shift(); }
+                if (++lag_n >= LAG_EVERY) { lag_n = 0; find_lag(); }
+                var n = far_inst.length, top = 0, i;
+                if (lag >= 0) { for (i = Math.max(0, n - 1 - lag - 1); i <= Math.min(n - 1, n - 1 - lag + 1); i++) if (far_inst[i] > top) top = far_inst[i]; }
+                else for (i = Math.max(0, n - FAR_AREA); i < n; i++) if (far_inst[i] > top) top = far_inst[i];
+                return top;
+            }
+            function find_lag() {
+                var n = far_inst.length, len = n - LAG_MAX;
+                if (len < 60) return;
+                var lf = far_inst.map(function (x) { return Math.log(x + 30); }), lm = mic_inst.map(function (x) { return Math.log(x + 30); });
+                var fmin = 1e9, fmax = -1e9;
+                for (var t = LAG_MAX; t < n; t++) { fmin = Math.min(fmin, lf[t]); fmax = Math.max(fmax, lf[t]); }
+                if (fmax - fmin < 1.5) return;
+                var best = -1, bc = LAG_CORR;
+                for (var L = 0; L <= LAG_MAX; L++) {
+                    var sm = 0, sf = 0, smm = 0, sff = 0, smf = 0;
+                    for (t = LAG_MAX; t < n; t++) { var a = lm[t], b = lf[t - L]; sm += a; sf += b; smm += a * a; sff += b * b; smf += a * b; }
+                    var cv = smf - sm * sf / len, vm = smm - sm * sm / len, vf = sff - sf * sf / len;
+                    if (vm <= 1e-6 || vf <= 1e-6) continue;
+                    var cc = cv / Math.sqrt(vm * vf);
+                    if (cc > bc) { bc = cc; best = L; }
+                }
+                lag = best;
+            }
+            function couple_of(m) {
+                if (m.ratios.length < 50) return COUPLE_START;
+                var a = m.ratios.slice().sort(function (x, y) { return x - y; });
+                return a[Math.floor(a.length * COUPLE_PCT)];
+            }
+            var FULL = 5, REACH = 48, EDGE = 0.7, ROLL = 0.09;
+            var V = Module.mcVoice = {};
+            var c = load();
+            var live = false, ok = false, hello_n = 0, hello_at = 0, hello_on = true, gagged = false, ptt_down = false;
+            var monitor = false, SELF = -2147483648, capturing = false;
+            var ctx = null, master = null, mic = null, spk = {}, testing = false, prob = null;
+            var st = { sent: 0, got: 0, played: 0, dropped: 0 };
+            var can = typeof AudioEncoder !== 'undefined' && typeof AudioDecoder !== 'undefined' && typeof AudioWorkletNode !== 'undefined';
+
+            function load() {
+                var o = {};
+                try { o = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { }
+                for (var k in DEF) if (!(k in o)) o[k] = DEF[k];
+                return o;
+            }
+            function save() { try { localStorage.setItem(KEY, JSON.stringify(c)); } catch (e) { } }
+            var mode = 0;
+            function game_mode() { try { return Module._mcVoiceLive ? Module._mcVoiceLive() | 0 : 0; } catch (e) { return 0; } }
+            function out(arr) {
+                if (mode === 3) { if (Module.mcNet && Module.mcNet.voiceTo) { Module.mcNet.voiceTo(1, arr); st.sent++; return true; } return false; }
+                if (mode === 2) { if (arr[0] === UP) { host_up(1, arr); st.sent++; } return true; }
+                try { if (Module.ccall('mcVoiceSend', 'number', ['array', 'number'], [arr, arr.length])) { st.sent++; return true; } } catch (e) { }
+                return false;
+            }
+
+            var RANGE = 56, hello_peers = {};
+            function eid_of(peer) { try { return Module._mcVoicePeerEid ? Module._mcVoicePeerEid(peer) : -1; } catch (e) { return -1; } }
+            function where(eid) {
+                var me = pos(-1);
+                if (!me) return null;
+                if (eid === eid_of(1)) return [me[0], me[1], me[2]];
+                var p = pos(eid);
+                return p ? [p[4], p[5], p[6]] : null;
+            }
+            V.hostRecv = function (peer, d) {
+                if (mode !== 2 || !d || !d.length) return;
+                if (d[0] === HELLO) {
+                    hello_peers[peer] = true;
+                    Module.mcNet.voiceTo(peer, new Uint8Array([HELLO, PROTO]));
+                    Module.mcNet.voiceTo(peer, new Uint8Array([STATE, 0]));
+                    return;
+                }
+                if (d[0] === UP && hello_peers[peer] && d.length < 1500) host_up(peer, d);
+            };
+            function host_up(peer, d) {
+                var eid = eid_of(peer);
+                if (eid < 0) return;
+                var end = d.length < 3, o = new Uint8Array(end ? 5 : d.length + 4);
+                o[0] = DOWN; o[1] = eid >>> 24; o[2] = eid >>> 16; o[3] = eid >>> 8; o[4] = eid;
+                if (!end) { o[5] = d[1]; o.set(d.subarray(2), 6); }
+                var from = where(eid);
+                var near = function (lid) {
+                    if (end) return true;
+                    var at = where(lid);
+                    if (!from || !at) return false;
+                    var dx = at[0] - from[0], dy = at[1] - from[1], dz = at[2] - from[2];
+                    return dx * dx + dy * dy + dz * dz <= RANGE * RANGE;
+                };
+                (Module.mcNet.voicePeers ? Module.mcNet.voicePeers() : []).forEach(function (q) {
+                    if (q !== peer && hello_peers[q] && near(eid_of(q))) Module.mcNet.voiceTo(q, o);
+                });
+                if (peer !== 1 && near(eid_of(1))) V.recv(o);
+            }
+            function pos(eid) {
+                try {
+                    var p = Module._mcVoicePos ? Module._mcVoicePos(eid) : 0;
+                    if (!p) return null;
+                    var H = typeof HEAPU8 !== 'undefined' ? HEAPU8 : Module.HEAPU8;
+                    return new Float32Array(H.buffer, p, 9).slice();
+                } catch (e) { return null; }
+            }
+            function name_of(eid) { try { return Module.ccall('mcVoiceName', 'string', ['number'], [eid]) || ''; } catch (e) { return ''; } }
+            V.active = function () { return live && ok && c.on; };
+
+            function audio() {
+                if (ctx) return ctx;
+                try { ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' }); } catch (e) { ctx = null; prob = "This browser can't play voice"; return null; }
+                master = ctx.createGain();
+                master.connect(ctx.destination);
+                try { voiceTap = ctx.createAnalyser(); voiceTap.fftSize = 2048; master.connect(voiceTap); } catch (e) { voiceTap = null; }
+                return ctx;
+            }
+            ['pointerdown', 'keydown', 'touchstart'].forEach(function (ev) {
+                window.addEventListener(ev, function () { if (ctx && ctx.state === 'suspended') ctx.resume().catch(function () { }); }, true);
+            });
+
+            var SKIP = /stereo mix|what u hear|wave out|loopback|hands[- ]free|ag audio/i;
+            var auto = { pick: '', said: null, scouting: false, last: 0, window: null, pending: null, pn: 0 };
+            function dev_now() { return !c.mic ? auto.pick : c.mic === 'default' ? '' : c.mic; }
+            function Stats() { return { frames: 0, speech: 0, onsets: 0, was: false, floor: 1e9, se: 0, sd: 0, peak: 0, es: 0, eq: 0 }; }
+            function far_now() { var now = performance.now(); for (var k in spk) if (spk[k].id !== SELF && !spk[k].ended && now - spk[k].last < 300) return true; return false; }
+            function st_add(st, f) {
+                if (far_now()) { st.was = false; return; }
+                var e = 0, d = 0, zc = 0, pk = 0, prev = f[0] * 32768;
+                for (var i = 0; i < f.length; i++) {
+                    var x = f[i] * 32768;
+                    e += x * x;
+                    if (i > 0) { var dx = x - prev; d += dx * dx; if ((x >= 0) !== (prev >= 0)) zc++; }
+                    var ax = x < 0 ? -x : x; if (ax > pk) pk = ax;
+                    prev = x;
+                }
+                var r = Math.sqrt(e / f.length), le = Math.log10(e / f.length + 1);
+                st.peak = Math.max(st.peak, pk); st.es += le; st.eq += le * le;
+                st.floor = r < st.floor ? Math.max(1, r) : st.floor + (r - st.floor) * 0.003;
+                var zcr = zc / f.length, sp = r > 200 && r > st.floor * 3 && zcr > 0.01 && zcr < 0.35;
+                st.frames++;
+                if (sp) { st.speech++; st.se += e; st.sd += d; if (!st.was) st.onsets++; }
+                st.was = sp;
+            }
+            function st_dead(st) {
+                if (st.frames < 25) return false;
+                var mean = st.es / st.frames, v = st.eq / st.frames - mean * mean;
+                return st.peak < 8 || (v < 1e-4 && mean < 1.5);
+            }
+            function st_score(st) {
+                if (!st.frames || st.onsets < 2 || !st.speech) return 0;
+                var act = st.speech / st.frames, sr = Math.sqrt(st.se / (st.speech * 960));
+                var snr = 20 * Math.log10(sr / Math.max(1, st.floor)), hf = st.sd / Math.max(1, st.se);
+                var q = Math.max(0, Math.min(1, snr / 30)) * 0.7 + Math.max(0, Math.min(1, hf / 0.5)) * 0.3;
+                return act * (0.5 + 0.5 * q);
+            }
+            function auto_feed(m, f) {
+                if (auto.window) st_add(auto.window, f);
+                if (!m.auto) return;
+                m.sec = m.sec || Stats();
+                st_add(m.sec, f);
+                var now = performance.now();
+                if (!m.last_voice || m.talking) m.last_voice = now;
+                if (m.sec.frames >= 50) {
+                    if (st_dead(m.sec)) { if (!m.dead_since) m.dead_since = now; } else m.dead_since = 0;
+                    m.sec = Stats();
+                    var since = now - auto.last, dead = m.dead_since && now - m.dead_since >= 2000;
+                    var go = dead ? since >= 8000 : now - m.last_voice >= 20000 ? since >= 30000 : m.talking && since >= 90000;
+                    if (go && !auto.scouting) scout(m.dev, !!dead);
+                }
+            }
+            function scout(cur, cur_dead) {
+                auto.scouting = true; auto.last = performance.now();
+                var win = auto.window = Stats();
+                list_devs().then(function () {
+                    var cands = devs.filter(function (d) { return d.deviceId !== cur && !SKIP.test(d.label || ''); }).map(function (d) { return d.deviceId; });
+                    if (cur) cands.push('');
+                    return Promise.all(cands.map(function (id) { return listen(id); })).then(function (sts) {
+                        var best = -1, bs = 0;
+                        sts.forEach(function (st, i) { if (!st || st.frames < 20 || st_dead(st)) return; var sc = st_score(st); if (sc > bs) { bs = sc; best = i; } });
+                        var cs = st_score(win), to = null;
+                        if (best >= 0 && bs >= 0.08 && bs > cs * 1.4) {
+                            var b = cands[best];
+                            if (cur_dead || cs < 0.02) to = b;
+                            else if (b === auto.pending && ++auto.pn >= 2) to = b;
+                            else { auto.pending = b; auto.pn = 1; }
+                        } else { auto.pending = null; auto.pn = 0; }
+                        if (to === null && cur_dead && cur) to = '';
+                        if (to === null || to === auto.pick) return;
+                        if (!cur_dead && performance.now() - (auto.switched || -1e9) < 30000) return;
+                        auto.switched = performance.now();
+                        auto.pending = null; auto.pn = 0; auto.pick = to;
+                        var lab = 'the default mic';
+                        devs.forEach(function (d) { if (d.deviceId === to) lab = d.label || 'another mic'; });
+                        auto.said = lab;
+                        console.log('[voice] Auto mic: now ' + lab);
+                    });
+                }).catch(function () { }).then(function () { auto.scouting = false; auto.window = null; });
+            }
+            function listen(id) {
+                var a = audio();
+                if (!a) return Promise.resolve(null);
+                var want = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+                if (id) want.deviceId = { exact: id };
+                var st = Stats(), stream = null, node = null, src = null, sink = null;
+                return Promise.all([worklet_p || (worklet_p = a.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })))),
+                    navigator.mediaDevices.getUserMedia({ audio: want })]).then(function (r) {
+                    stream = r[1];
+                    src = a.createMediaStreamSource(stream); node = new AudioWorkletNode(a, 'mcvoice-cap'); sink = a.createGain(); sink.gain.value = 0;
+                    src.connect(node); node.connect(sink); sink.connect(a.destination);
+                    node.port.onmessage = function (e) { st_add(st, e.data); };
+                    return new Promise(function (res) { setTimeout(res, 2500); });
+                }).then(function () { return st; }, function () { return null; }).then(function (v) {
+                    try { if (node) { node.port.onmessage = null; node.disconnect(); } if (src) src.disconnect(); if (sink) sink.disconnect(); } catch (e) { }
+                    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+                    return v;
+                });
+            }
+
+            var WORKLET = 'class C extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(960);this.n=0}' +
+                'process(i){var c=i[0]&&i[0][0];if(c)for(var k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n===960){this.port.postMessage(this.b,[this.b.buffer]);this.b=new Float32Array(960);this.n=0}}return true}}' +
+                "registerProcessor('mcvoice-cap',C)";
+            var worklet_p = null;
+            function start_mic(test) {
+                var a = audio();
+                if (!a || !can) { prob = "This browser can't do voice chat"; return; }
+                var dev = dev_now();
+                var m = mic = { test: test, dev: dev, auto: !c.mic, clean: c.clean, echo: c.echo, stream: null, node: null, enc: null, talking: false, hang: 0, pre: [], gain: 1, floor: 300, ts: 0, level: 0, dead: false, louds: [], run: 0, ratios: [], couple: COUPLE_START, far: 0 };
+                if (!worklet_p) worklet_p = a.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
+                var want = { channelCount: 1, echoCancellation: !!c.echo, noiseSuppression: !!c.clean, autoGainControl: true };
+                if (dev) want.deviceId = { exact: dev };
+                Promise.all([worklet_p, navigator.mediaDevices.getUserMedia({ audio: want }).catch(function (e) {
+                    if (dev && e && e.name === 'OverconstrainedError') { delete want.deviceId; return navigator.mediaDevices.getUserMedia({ audio: want }); }
+                    throw e;
+                })]).then(function (r) {
+                    var s = r[1];
+                    if (m.dead) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+                    m.stream = s;
+                    var src = a.createMediaStreamSource(s);
+                    var node = m.node = new AudioWorkletNode(a, 'mcvoice-cap');
+                    var sink = a.createGain(); sink.gain.value = 0;
+                    src.connect(node); node.connect(sink); sink.connect(a.destination);
+                    m.src = src; m.sink = sink;
+                    node.port.onmessage = function (e) { try { frame(m, e.data); } catch (x) { } };
+                    make_enc(m);
+                    prob = null;
+                }).catch(function (e) {
+                    prob = e && e.name === 'NotAllowedError' ? 'Microphone blocked by the browser' : 'No microphone';
+                    if (!m.dead) setTimeout(function () { if (mic === m) stop_mic(); }, 3000);
+                });
+            }
+            function make_enc(m) {
+                var e = m.enc = new AudioEncoder({
+                    output: function (chunk) {
+                        var b = new Uint8Array(chunk.byteLength + 2);
+                        b[0] = UP;
+                        b[1] = m.louds.length ? m.louds.shift() : 128;
+                        chunk.copyTo(b.subarray(2));
+                        if (mic === m && !m.test) out(b);
+                        if (mic === m) self_play(b);
+                    },
+                    error: function () { prob = 'Voice encoder failed'; }
+                });
+                var cfg = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000, opus: { frameDuration: 20000, complexity: 5, application: 'voip', signal: 'voice' } };
+                try { e.configure(cfg); } catch (x) { delete cfg.opus; try { e.configure(cfg); } catch (y) { prob = 'Voice encoder failed'; } }
+            }
+            function stop_mic() {
+                var m = mic;
+                mic = null;
+                if (!m) return;
+                m.dead = true;
+                if (m.talking) end_spurt(m);
+                try { m.node && (m.node.port.onmessage = null, m.node.disconnect()); m.src && m.src.disconnect(); m.sink && m.sink.disconnect(); } catch (e) { }
+                if (m.stream) m.stream.getTracks().forEach(function (t) { t.stop(); });
+                try { m.enc && m.enc.state !== 'closed' && m.enc.close(); } catch (e) { }
+            }
+            function rms(f) { var s = 0; for (var i = 0; i < f.length; i++) s += f[i] * f[i]; return Math.sqrt(s / f.length) * 32768; }
+            function frame(m, f) {
+                var fe = Module.mcVoiceFakeEcho;
+                if (fe > 0) [Module.mcGameTap, voiceTap].forEach(function (an) {
+                    if (!an) return;
+                    var b = new Float32Array(an.fftSize); an.getFloatTimeDomainData(b);
+                    for (var i = 0; i < f.length; i++) f[i] += b[b.length - f.length + i] * fe;
+                });
+                auto_feed(m, f);
+                var r = rms(f);
+                var loud = r < 1 ? 1 : Math.max(1, Math.min(255, Math.round((20 * Math.log10(r / 32768) + 60) * 255 / 60)));
+                m.floor = r < m.floor ? r : m.floor + (r - m.floor) * 0.002;
+                m.floor = Math.max(30, m.floor);
+                var far = c.echo ? game_far(r) : 0, cp = m.couple, over = lag >= 0 ? OVER_ECHO_LAG : OVER_ECHO;
+                m.far = far;
+                if (far > 300) {
+                    m.ratios.push(Math.max(0.005, Math.min(4, r / far)));
+                    if (m.ratios.length > COUPLE_N) m.ratios.shift();
+                    cp = m.couple = couple_of(m);
+                }
+                var voiced;
+                if (m.talking) voiced = r >= MIN_RMS && r > m.floor * 2 && (far <= 200 || r >= HOLD_ECHO * cp * far);
+                else {
+                    var go = r >= MIN_RMS && r > m.floor * 3 && (far <= 200 || r >= over * cp * far) && zcr(f) < ONSET_ZCR;
+                    m.run = go ? m.run + 1 : 0;
+                    voiced = m.run >= OPEN_FRAMES;
+                }
+                if (voiced) {
+                    m.hang = HANG;
+                    var want = Math.max(GMIN, Math.min(GMAX, TARGET / Math.max(1, r)));
+                    m.gain += (want - m.gain) * EASE;
+                } else if (m.hang > 0) m.hang--;
+                if (c.ptt) { if (ptt_down) m.ph = 3; else if (m.ph > 0) m.ph--; m.hang = m.ph || 0; }
+                m.loud = loud;
+                for (var i = 0; i < f.length; i++) {
+                    var v = f[i] * m.gain * 32768, a = Math.abs(v);
+                    if (a > KNEE) { var o = (a - KNEE) / (32767 - KNEE); v = (v < 0 ? -1 : 1) * (KNEE + (32767 - KNEE) * (o / (1 + o))); }
+                    f[i] = Math.max(-1, Math.min(1, v / 32768));
+                }
+                m.level = Math.min(1, rms(f) / 12000);
+                if (m.test && !(monitor && testing)) { m.talking = m.hang > 0; return; }
+                if (m.hang > 0) {
+                    if (!m.talking) { m.talking = true; m.pre.forEach(function (p) { enc(m, p); }); m.pre = []; }
+                    enc(m, f);
+                } else {
+                    if (m.talking) end_spurt(m);
+                    m.pre.push(f);
+                    while (m.pre.length > PREROLL) m.pre.shift();
+                }
+            }
+            function enc(m, f) {
+                if (!m.enc || m.enc.state !== 'configured') return;
+                try { m.enc.encode(new AudioData({ format: 'f32', sampleRate: 48000, numberOfFrames: 960, numberOfChannels: 1, timestamp: m.ts, data: f })); m.louds.push(m.loud || 128); if (m.louds.length > 20) m.louds.shift(); } catch (e) { }
+                m.ts += 20000;
+            }
+            function end_spurt(m) {
+                m.talking = false;
+                m.hang = 0;
+                var e = m.enc;
+                (e && e.state === 'configured' ? e.flush() : Promise.resolve()).catch(function () { }).then(function () { if (!m.test) out(new Uint8Array([UP])); });
+            }
+
+            V.recv = function (d) {
+                if (!d || !d.length) return;
+                if (d[0] === HELLO) {
+                    ok = true;
+                    if (mode === 1 && !hurt_said) { hurt_said = true; out(new Uint8Array([HURT_SET, 0])); }
+                    return;
+                }
+                if (d[0] === STATE) { gagged = d.length > 1 && (d[1] & 1) !== 0; return; }
+                if (d[0] === HURT_CLIP) { hurt_clip(d); return; }
+                if (d[0] === HURT_PLAY) { hurt_play(d); return; }
+                if (d[0] !== DOWN || d.length < 5 || !V.active() || !can) return;
+                st.got++;
+                var id = (d[1] << 24) | (d[2] << 16) | (d[3] << 8) | d[4];
+                var s = spk[id];
+                if (d.length <= 6) { if (s) s.ended = true; return; }
+                if (!s) s = spk[id] = new_spk(id);
+                if (!s) return;
+                s.last = performance.now();
+                s.ended = false;
+                s.loud = d[5];
+                try { s.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: s.ts, data: d.subarray(6) })); } catch (e) { }
+                s.ts += 20000;
+            };
+            var HURT_SET = 4, HURT_CLIP = 5, HURT_PLAY = 6, hurt = {}, hurt_said = false;
+            function i32(d, o) { return ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) | 0; }
+            function hurt_clip(d) {
+                if (d.length < 11 || !can) return;
+                var id = i32(d, 1), hash = i32(d, 5), n = d[9], o = 10, frames = [], i;
+                if (!n || n > 60) return;
+                for (i = 0; i < n; i++) {
+                    if (o + 2 > d.length) return;
+                    var len = (d[o] << 8) | d[o + 1];
+                    o += 2;
+                    if (len <= 0 || len > 1275 || o + len > d.length) return;
+                    frames.push(d.slice(o, o + len));
+                    o += len;
+                }
+                var parts = [], total = 0, h = hurt[id] = { hash: hash, buf: null, pend: 0 };
+                var dec = new AudioDecoder({ output: function (ad) {
+                    try { var f = new Float32Array(ad.numberOfFrames); ad.copyTo(f, { planeIndex: 0, format: 'f32-planar' }); parts.push(f); total += f.length; } catch (e) { }
+                    try { ad.close(); } catch (e) { }
+                }, error: function () { } });
+                try { dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 }); } catch (e) { return; }
+                for (i = 0; i < frames.length; i++) { try { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: i * 20000, data: frames[i] })); } catch (e) { } }
+                dec.flush().then(function () {
+                    try { dec.close(); } catch (e) { }
+                    var a = audio();
+                    if (!a || !total || hurt[id] !== h) return;
+                    var b = a.createBuffer(1, total, 48000), all = new Float32Array(total), at = 0;
+                    for (var k = 0; k < parts.length; k++) { all.set(parts[k], at); at += parts[k].length; }
+                    var pk = 1e-6, e = 0, cnt = 0, j, q;
+                    for (j = 0; j < total; j++) { q = all[j] < 0 ? -all[j] : all[j]; if (q > pk) pk = q; }
+                    for (j = 0; j + 960 <= total; j += 960) { var fe = 0; for (q = j; q < j + 960; q++) fe += all[q] * all[q]; fe = Math.sqrt(fe / 960); if (fe > 195 / 32768) { e += fe * fe; cnt++; } }
+                    var lr = Math.sqrt(e / Math.max(1, cnt)), cg = Math.min(1, 4000 / 32768 / Math.max(1e-6, lr), 24000 / 32768 / pk);
+                    if (cg < 0.999) for (j = 0; j < total; j++) all[j] *= cg;
+                    b.copyToChannel(all, 0);
+                    h.buf = b;
+                    if (h.pend) { var pt = h.pend; h.pend = 0; hurt_go(id, h, pt); }
+                }).catch(function () { });
+            }
+            function hurt_play(d) {
+                if (d.length < 10) return;
+                var id = i32(d, 1), h = hurt[id];
+                if (!h || h.hash !== i32(d, 5)) return;
+                if (!h.buf) { h.pend = d[9] / 100; return; }
+                hurt_go(id, h, d[9] / 100);
+            }
+            function hurt_go(id, h, pitch) {
+                var a = audio(), p = pos(id);
+                if (!a || !p) return;
+                if (a.state === 'suspended') { try { a.resume(); } catch (e) { } }
+                place_ears(p);
+                var dx = p[4] - p[0], dy = p[5] - p[1], dz = p[6] - p[2];
+                var sv = typeof Module.mcSoundVolume === 'number' ? Module.mcSoundVolume : 1;
+                var g = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy + dz * dz) / 16) * sv;
+                if (g <= 0.001) return;
+                try {
+                    var src = a.createBufferSource(), gn = a.createGain(), pan = a.createPanner();
+                    src.buffer = h.buf;
+                    src.playbackRate.value = Math.max(0.25, Math.min(4, pitch || 1));
+                    gn.gain.value = Math.min(2, g);
+                    pan.panningModel = 'HRTF'; pan.distanceModel = 'linear'; pan.rolloffFactor = 0;
+                    if (pan.positionX) { pan.positionX.value = p[4]; pan.positionY.value = p[5]; pan.positionZ.value = p[6]; } else pan.setPosition(p[4], p[5], p[6]);
+                    src.connect(gn); gn.connect(pan); pan.connect(master);
+                    src.start();
+                    st.hurts = (st.hurts || 0) + 1;
+                } catch (e) { }
+            }
+            function place_ears(me) {
+                var L = ctx.listener, yaw = me[3] * Math.PI / 180, fx = -Math.sin(yaw), fz = Math.cos(yaw);
+                if (L.positionX) {
+                    L.positionX.value = me[0]; L.positionY.value = me[1]; L.positionZ.value = me[2];
+                    L.forwardX.value = fx; L.forwardY.value = 0; L.forwardZ.value = fz;
+                    L.upX.value = 0; L.upY.value = 1; L.upZ.value = 0;
+                } else { L.setPosition(me[0], me[1], me[2]); L.setOrientation(fx, 0, fz, 0, 1, 0); }
+            }
+            function self_play(b) {
+                if (!monitor || !testing || c.muted) return;
+                var s = spk[SELF] || (spk[SELF] = new_spk(SELF));
+                if (!s) return;
+                s.last = performance.now(); s.ended = false;
+                try { s.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: s.ts, data: b.subarray(2) })); } catch (e) { }
+                s.ts += 20000;
+            }
+            function new_spk(id) {
+                var a = audio();
+                if (!a) return null;
+                var s = { id: id, at: 0, last: 0, ended: false, ts: 0, gain: a.createGain(), lp: a.createBiquadFilter(), pan: a.createPanner(), name: '' };
+                s.lp.type = 'lowpass'; s.lp.frequency.value = 22000;
+                s.pan.panningModel = 'HRTF'; s.pan.distanceModel = 'linear'; s.pan.rolloffFactor = 0;
+                s.gain.gain.value = 0;
+                if (id === SELF) { s.gain.gain.value = 1; s.gain.connect(master); }
+                else { s.gain.connect(s.lp); s.lp.connect(s.pan); s.pan.connect(master); }
+                s.dec = new AudioDecoder({ output: function (ad) { play(s, ad); }, error: function () { } });
+                try { s.dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 }); } catch (e) { return null; }
+                return s;
+            }
+            function play(s, ad) {
+                try {
+                    var n = ad.numberOfFrames, sr = ad.sampleRate, b = ctx.createBuffer(1, n, sr), f = new Float32Array(n);
+                    ad.copyTo(f, { planeIndex: 0, format: 'f32-planar' });
+                    ad.close();
+                    level(s, f);
+                    b.copyToChannel(f, 0);
+                    var now = ctx.currentTime;
+                    if (s.at < now) s.at = now + 0.06;
+                    if (s.at - now > 0.3) { st.dropped++; return; }
+                    var src = ctx.createBufferSource();
+                    src.buffer = b;
+                    src.connect(s.gain);
+                    src.start(s.at);
+                    s.at += n / sr;
+                    st.played++;
+                } catch (e) { try { ad.close(); } catch (x) { } }
+            }
+            var LV_TARGET = 2500 / 32768, LV_MIN = 0.2, LV_MAX = 6, LV_VOICED = 180 / 32768, LV_CEIL = 18000 / 32768, LV_KNEE = 14000 / 32768;
+            function level(s, f) {
+                var e = 0, pk = 0, i;
+                for (i = 0; i < f.length; i++) { e += f[i] * f[i]; var a0 = f[i] < 0 ? -f[i] : f[i]; if (a0 > pk) pk = a0; }
+                var r = Math.sqrt(e / f.length);
+                if (s.norm === undefined) { s.norm = 1; s.applied = 1; }
+                if (r > LV_VOICED) { var want = Math.max(LV_MIN, Math.min(LV_MAX, LV_TARGET / r)); s.norm += (want - s.norm) * (want < s.norm ? 0.4 : 0.03); }
+                var g = s.norm;
+                if (pk * g > LV_CEIL) g = LV_CEIL / pk;
+                var g0 = g < s.applied ? g : s.applied;
+                for (i = 0; i < f.length; i++) {
+                    var v = f[i] * (g0 + (g - g0) * i / f.length), a = v < 0 ? -v : v;
+                    if (a > LV_KNEE) v = (v < 0 ? -1 : 1) * (LV_KNEE + (1 - LV_KNEE) * Math.tanh((a - LV_KNEE) / (1 - LV_KNEE)));
+                    f[i] = Math.max(-1, Math.min(1, v));
+                }
+                s.applied = g;
+            }
+            function loud(d) {
+                if (d >= REACH) return 0;
+                var g = 1 / (1 + ROLL * Math.max(0, d - FULL));
+                var e = Math.max(0, Math.min(1, (d - REACH * EDGE) / (REACH * (1 - EDGE))));
+                return g * (1 - e * e * (3 - 2 * e));
+            }
+            function place() {
+                if (!ctx) return;
+                var me = pos(-1);
+                if (!me) return;
+                var L = ctx.listener, t = ctx.currentTime, yaw = me[3] * Math.PI / 180;
+                var fx = -Math.sin(yaw), fz = Math.cos(yaw);
+                if (L.positionX) {
+                    L.positionX.setTargetAtTime(me[0], t, 0.03); L.positionY.setTargetAtTime(me[1], t, 0.03); L.positionZ.setTargetAtTime(me[2], t, 0.03);
+                    L.forwardX.setTargetAtTime(fx, t, 0.03); L.forwardY.setTargetAtTime(0, t, 0.03); L.forwardZ.setTargetAtTime(fz, t, 0.03);
+                    L.upX.value = 0; L.upY.value = 1; L.upZ.value = 0;
+                } else { L.setPosition(me[0], me[1], me[2]); L.setOrientation(fx, 0, fz, 0, 1, 0); }
+                var sv = typeof Module.mcSoundVolume === 'number' ? Module.mcSoundVolume : 1;
+                var vol = Math.max(0, Math.min(2, c.vol / 100 * sv)), now = performance.now();
+                for (var k in spk) {
+                    var s = spk[k];
+                    if (now - s.last > 20000) { forget(k); continue; }
+                    if (s.id === SELF) { s.gain.gain.setTargetAtTime(Math.min(2, vol), t, 0.03); continue; }
+                    var p = pos(s.id), g = 0, hf = 1;
+                    if (p) {
+                        var dx = p[4] - me[0], dy = p[5] - me[1], dz = p[6] - me[2], d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        g = loud(d);
+                        hf = Math.max(0.05, Math.exp(-p[7] * 0.9));
+                        g *= Math.max(0.25, Math.exp(-p[7] * 0.35));
+                        if (p[8]) { hf *= 0.15; g *= 0.6; }
+                        if (s.pan.positionX) { s.pan.positionX.setTargetAtTime(p[4], t, 0.03); s.pan.positionY.setTargetAtTime(p[5], t, 0.03); s.pan.positionZ.setTargetAtTime(p[6], t, 0.03); }
+                        else s.pan.setPosition(p[4], p[5], p[6]);
+                        if (!s.name) s.name = name_of(s.id);
+                    }
+                    s.gain.gain.setTargetAtTime(Math.min(2, g * vol), t, 0.03);
+                    s.lp.frequency.setTargetAtTime(500 * Math.pow(44, hf), t, 0.05);
+                }
+            }
+            var DUCK_MIN = 0.35, duck = 1, duck_at = 0;
+            function duck_tick(act) {
+                var loud = 0, now = performance.now();
+                if (act) for (var k in spk) {
+                    var s = spk[k];
+                    if (s.id === SELF || s.ended || now - s.last > 300) continue;
+                    loud = Math.max(loud, Math.min(1, s.gain.gain.value));
+                }
+                var dt = duck_at ? Math.min(0.25, (now - duck_at) / 1000) : 0;
+                duck_at = now;
+                var want = 1 - (1 - DUCK_MIN) * Math.min(1, loud * 1.6);
+                duck += (want - duck) * (1 - Math.exp(-dt / (want < duck ? 0.15 : 1.2)));
+                if (Math.abs(duck - 1) < 0.003) duck = 1;
+                Module.mcVoiceDuck = duck;
+            }
+            function forget(k) {
+                var s = spk[k];
+                delete spk[k];
+                try { s.dec.close(); } catch (e) { }
+                try { s.gain.disconnect(); s.lp.disconnect(); s.pan.disconnect(); } catch (e) { }
+            }
+            function talking_ids() {
+                var r = [], now = performance.now();
+                for (var k in spk) if (!spk[k].ended && now - spk[k].last < 300) r.push(spk[k]);
+                return r;
+            }
+
+            function tick() {
+                if (typeof Module.mcVoiceVolume === 'number' && Module.mcVoiceVolume !== vol_seen) { vol_seen = Module.mcVoiceVolume; if (c.vol !== vol_seen) { c.vol = vol_seen; save(); } }
+                var md = game_mode(), l = md > 0;
+                if (md !== mode) {
+                    mode = md; live = l; ok = md === 2; gagged = false; hello_n = 0; hello_at = 0; hello_peers = {}; hurt = {}; hurt_said = false;
+                    for (var k in spk) forget(k);
+                }
+                if (md === 2) { var any = false; for (var hp in hello_peers) any = true; ok = any; }
+                var now = performance.now();
+                if (l && md !== 2 && (c.on || md === 1) && !ok && hello_n < 6 && now - hello_at > 2500) { hello_at = now; hello_n++; hello_on = c.on; out(new Uint8Array([HELLO, c.on ? PROTO : 0])); }
+                else if (md === 1 && ok && hello_on !== c.on) { hello_on = c.on; out(new Uint8Array([HELLO, c.on ? PROTO : 0])); }
+                var act = V.active(), send = act && !c.muted;
+                var need = send || testing;
+                if (mic && (!need || mic.dev !== dev_now() || mic.auto !== !c.mic || mic.clean !== c.clean || mic.echo !== c.echo || mic.test === send)) stop_mic();
+                if (!mic && need && can) start_mic(!send);
+                if (!mic && !need && can) prob = null;
+                if (auto.said && act) { try { Module.ccall('mcChatPrint', null, ['string', 'number'], ['\u00a7eVoice chat switched to ' + auto.said + ", the mic that's hearing you.", 0]); } catch (e) { } auto.said = null; }
+                if (act) place();
+                duck_tick(act);
+                if (!act && spk[SELF]) spk[SELF].gain.gain.value = Math.max(0, Math.min(2, c.vol / 100));
+                if (act && !c.hinted) {
+                    c.hinted = true; save();
+                    try { Module.ccall('mcChatPrint', null, ['string', 'number'], ['\u00a7eVoice chat is on here, just talk. ' + String(c.key || 'KeyM').replace(/^Key/, '') + ' mutes you; the mic button in the pause menu has the settings.', 0]); } catch (e) { }
+                }
+                hud(act);
+            }
+            setInterval(function () { try { tick(); } catch (e) { } }, 50);
+
+            window.addEventListener('keydown', function (e) {
+                var cv = document.getElementById('canvas');
+                if (box && !capturing) {
+                    if (c.ptt && c.pttKey && e.code === c.pttKey) { ptt_down = true; e.preventDefault(); return; }
+                    if (!c.ptt && c.key && e.code === c.key && !e.repeat) { c.muted = !c.muted; save(); mic_force = true; e.preventDefault(); return; }
+                    return;
+                }
+                if (!cv || document.pointerLockElement !== cv || !V.active()) return;
+                if (c.ptt && c.pttKey && e.code === c.pttKey) { ptt_down = true; return; }
+                if (c.ptt || !c.key || e.code !== c.key || e.repeat) return;
+                c.muted = !c.muted; save();
+            }, true);
+            window.addEventListener('keyup', function (e) { if (c.pttKey && e.code === c.pttKey) ptt_down = false; }, true);
+            window.addEventListener('blur', function () { ptt_down = false; });
+
+            var hud_el = null, hud_key = '', vol_seen = null;
+            function pulse_col() {
+                var k = (0.84 + 0.16 * Math.sin(performance.now() * (2 * Math.PI / 2400))) * 1.12;
+                return 'rgb(' + Math.min(255, Math.round(200 * k)) + ',' + Math.min(255, Math.round(80 * k)) + ',' + Math.min(255, Math.round(94 * k)) + ')';
+            }
+            function mic_svg(col, off, px) {
+                var R = [[3,0,5,1],[2,1,6,6],[3,6,5,7],[0,4,1,7],[7,4,8,7],[1,7,2,8],[6,7,7,8],[2,8,6,9],[3,9,5,10],[1,10,7,11]], h = '';
+                R.forEach(function (r) { h += '<rect x="' + r[0] + '" y="' + r[1] + '" width="' + (r[2] - r[0]) + '" height="' + (r[3] - r[1]) + '"/>'; });
+                if (off) for (var i = 0; i < 11; i++) h += '<rect x="' + (i * 10 / 11 - 1).toFixed(2) + '" y="' + i + '" width="2" height="1"/>';
+                return '<svg width="' + 8 * px + '" height="' + 11 * px + '" viewBox="-1 0 10 11" style="filter:drop-shadow(' + px + 'px ' + px + 'px 0 rgba(16,16,20,.75));shape-rendering:crispEdges" fill="' + col + '">' + h + '</svg>';
+            }
+            function hud(act) {
+                var key = '';
+                var m = mic, off = c.muted || gagged || !!prob, col = off ? pulse_col() : m && m.talking && !m.test ? '#ffc94a' : '#8c8a96';
+                var names = [];
+                if (act) {
+                    talking_ids().forEach(function (s) { names.push(s.name || ('#' + s.id)); });
+                    key = col + '|' + (c.muted ? 'Muted' : gagged ? 'Muted by an op' : prob || '') + '|' + names.join(',') + '|' + Math.floor(performance.now() / 120);
+                }
+                if (key === hud_key) return;
+                hud_key = key;
+                if (!hud_el) {
+                    hud_el = document.createElement('div');
+                    hud_el.style.cssText = 'position:fixed;left:8px;top:8px;z-index:9989;pointer-events:none;font:16px "Minecraftia","Press Start 2P",monospace;color:#fff;text-shadow:2px 2px 0 #3f3f3f;line-height:22px';
+                    document.body.appendChild(hud_el);
+                }
+                if (!act) { hud_el.style.display = 'none'; return; }
+                hud_el.style.display = '';
+                var h = '', now = performance.now(), list = act ? talking_ids() : [];
+                list.slice(0, 3).forEach(function (sp, i) {
+                    var l = 0.35 + 0.65 * Math.max(0, ((sp.loud || 128) - 110) / 145), bars = '';
+                    for (var b = 0; b < 3; b++) {
+                        var bh = 2 + Math.round(10 * l * (0.5 + 0.5 * Math.sin(now / 90 + b * 2.1 + sp.id)));
+                        bars += '<span style="display:inline-block;width:4px;height:' + bh + 'px;margin-right:2px;background:#ffc94a;box-shadow:2px 2px 0 #3f3f3f"></span>';
+                    }
+                    h += '<div style="display:flex;align-items:flex-end;gap:6px"><span style="display:inline-flex;align-items:flex-end;height:14px;width:18px">' + bars + '</span>' + String(names[i]).replace(/[<>&]/g, '') + '</div>';
+                });
+                if (list.length > 3) h += '<div style="color:#c0c0c0">+' + (list.length - 3) + ' more talking</div>';
+                var label = c.muted ? 'Muted' : gagged ? 'Muted by an op' : prob || '';
+                h = '<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">' + mic_svg(col, off, 2) + (label ? '<span style="color:' + col + '">' + label + '</span>' : '') + '</div>' + h;
+                hud_el.innerHTML = h;
+            }
+
+            V.iconState = function () { return !c.on || c.muted || gagged || prob ? 2 : mic && mic.talking && !mic.test ? 1 : 0; };
+            V.auto = function () { return { pick: auto.pick, scouting: auto.scouting, last: auto.last }; };
+            V.stats = function () { var r = JSON.parse(JSON.stringify(st)); st.sent = st.got = st.played = st.dropped = 0; r.gate = mic ? Math.round(mic.couple * 100) / 100 + '/' + Math.round(mic.far) + '/' + Math.round(mic.floor) + '/lag' + lag : '-'; r.live = live; r.ok = ok; r.mic = mic ? (mic.test ? 'test' : 'open') : 'closed'; r.talking = !!(mic && mic.talking); r.prob = prob; r.speakers = Object.keys(spk).length; r.hurt_clips = Object.keys(hurt).length; return r; };
+
+            var box = null, devs = [], mic_force = false;
+            function status() {
+                if (!can) return "This browser can't do voice chat (no WebCodecs audio).";
+                if (prob) return prob;
+                if (!c.on) return 'Voice chat is off.';
+                if (gagged) return 'An op muted you, nobody hears your voice.';
+                if (c.muted || c.ptt || monitor) return status_test();
+                if (!live) return 'Open your world to friends, or join one, to talk.';
+                if (!ok) return "This server doesn't have voice chat.";
+                if (c.muted) return "You're muted (" + String(c.key || '').replace(/^Key/, '') + " unmutes). Others can still be heard.";
+                if (c.ptt && !(mic && mic.talking)) return 'Hold ' + String(c.pttKey || '').replace(/^Key/, '') + ' to talk.';
+                if (monitor) return mic && mic.talking ? 'This is what others hear.' : "Talk and you'll hear exactly what others hear.";
+                return 'Just talk, your mic sends while you speak (the bar goes gold).';
+            }
+            function status_test() {
+                if (c.muted) return "You're muted (" + String(c.key || '').replace(/^Key/, '') + " unmutes). Others can still be heard.";
+                if (c.ptt) return 'Hold ' + String(c.pttKey || '').replace(/^Key/, '') + ' to talk (the bar goes gold).';
+                return "Talk and you'll hear exactly what others hear.";
+            }
+            function meter() {
+                var lv = mic ? Math.min(1, Math.sqrt(mic.level || 0)) : 0, n = Math.round(lv * 24), bar = '';
+                for (var i = 0; i < 24; i++) bar += i < n ? '|' : '.';
+                return '§' + (mic && mic.talking ? '6' : 'a') + bar.slice(0, n) + '§8' + bar.slice(n);
+            }
+            function items(force) {
+                var cur_lab = 'Default';
+                devs.forEach(function (d) { if (d.deviceId === auto.pick) cur_lab = d.label || 'Microphone'; });
+                var opts = ['Auto (' + cur_lab.slice(0, 18) + ')', 'Default'].concat(devs.map(function (d) { return d.label || 'Microphone'; }));
+                var at = c.mic === 'default' ? 1 : 0;
+                devs.forEach(function (d, i) { if (d.deviceId === c.mic) at = i + 2; });
+                return [
+                    { t: 'toggle', id: 'on', label: 'Voice Chat', value: !!c.on, force: force, live: true },
+                    { t: 'toggle', id: 'micon', label: 'Mic', value: !c.muted, force: force || mic_force, live: true },
+                    { t: 'choice', id: 'dev', label: 'Microphone', options: opts, value: opts[at], force: force, live: true },
+                    { t: 'slider', id: 'vol', label: 'Voice Volume', min: 0, max: 200, step: 5, value: c.vol, force: force, live: true },
+                    { t: 'toggle', id: 'clean', label: 'Noise Removal', value: !!c.clean, force: force, live: true },
+                    { t: 'toggle', id: 'echo', label: 'Echo Cancel', value: !!c.echo, force: force, live: true },
+                    { t: 'choice', id: 'mode', label: 'Talk', options: ['Automatic', 'Push to Talk'], value: c.ptt ? 'Push to Talk' : 'Automatic', force: force, live: true },
+                    { t: 'toggle', id: 'self', label: 'Hear Myself (use headphones)', value: monitor, force: force, live: true },
+                    { t: 'key', id: 'key', label: 'Mute Key', shown: !c.key ? 'none' : String(c.key).replace(/^Key/, '').replace(/^Digit/, '') },
+                    { t: 'key', id: 'pttkey', label: 'Talk Key (push to talk)', shown: !c.pttKey ? 'none' : String(c.pttKey).replace(/^Key/, '').replace(/^Digit/, '') },
+                    { t: 'text', text: meter() },
+                    { t: 'text', text: status(), color: 'a0a0a0' }
+                ];
+            }
+            function read(v) {
+                if (!v) return;
+                if (v.on != null) c.on = v.on === '1' || v.on === true;
+                if (v.micon != null) c.muted = !(v.micon === '1' || v.micon === true);
+                if (v.clean != null) c.clean = v.clean === '1' || v.clean === true;
+                if (v.echo != null) c.echo = v.echo === '1' || v.echo === true;
+                if (v.mode != null) c.ptt = String(v.mode) === 'Push to Talk';
+                if (v.self != null) monitor = v.self === '1' || v.self === true;
+                if (v.vol != null && !isNaN(+v.vol)) {
+                    var nv = Math.max(0, Math.min(200, Math.round(+v.vol)));
+                    if (nv !== c.vol) { c.vol = nv; vol_seen = nv; try { if (Module._mcVoiceSetVolume) Module._mcVoiceSetVolume(nv); } catch (e) { } }
+                }
+                if (v.dev != null) {
+                    var lab = String(v.dev);
+                    c.mic = lab === 'Default' ? 'default' : '';
+                    if (lab.indexOf('Auto (') !== 0 && lab !== 'Default') devs.forEach(function (d) { if ((d.label || 'Microphone') === lab) c.mic = d.deviceId; });
+                }
+                save();
+            }
+            function list_devs() {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return Promise.resolve();
+                return navigator.mediaDevices.enumerateDevices().then(function (all) {
+                    devs = all.filter(function (d) { return d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications'; });
+                }).catch(function () { });
+            }
+            V.settings = function () {
+                if (box || !Module.mcDialog) return;
+                testing = true;
+                audio();
+                var timer = null;
+                list_devs().then(function () {
+                    box = Module.mcDialog.open({
+                        title: 'Voice Chat',
+                        items: items(false),
+                        buttons: [{ id: 'ok', label: 'Done', primary: true, cancel: true }],
+                        onAction: function (a, v, d) {
+                            read(v);
+                            if (a === 'ok') { done(); return; }
+                            if (a === 'key:key' || a === 'key:pttkey') {
+                                capturing = true;
+                                Module.mcDialog.captureKey(function (code) { capturing = false; if (a === 'key:key') c.key = code || ''; else c.pttKey = code || ''; save(); d.spec.items = items(false); d.update(); });
+                            }
+                        },
+                        onClose: function (v) { read(v); done(); }
+                    });
+                    timer = setInterval(function () {
+                        if (!box) return;
+                        list_devs();
+                        box.spec.items = items(false);
+                        box.update();
+                        mic_force = false;
+                    }, 150);
+                });
+                function done() { testing = false; monitor = false; ptt_down = false; box = null; if (timer) clearInterval(timer); }
+            };
+        })();
+
+        (function () {
             var open = null;
             Module.mcAskText = function (title, hint, current, maxLen, pendingKey) {
                 if (open) return;
@@ -1375,6 +2139,20 @@
                     if (pend && Date.now() - pend[2] < 600) playBuffer(buf, pend[0], pend[1]);
                 }).catch(function () { if (loadStarted[u] === started) { buffers[u] = 'failed'; failedAt[u] = Date.now(); delete pendingPlay[u]; } });
             }
+            var gameTap = null;
+            function tapGame(node) {
+                try {
+                    if (!gameTap) {
+                        gameTap = actx.createAnalyser();
+                        gameTap.fftSize = 2048;
+                        var z = actx.createGain(); z.gain.value = 0;
+                        gameTap.connect(z); z.connect(actx.destination);
+                        Module.mcGameTap = gameTap;
+                    }
+                    node.connect(gameTap);
+                } catch (e) { }
+            }
+            Module.mcTapGame = tapGame;
             function playBuffer(buf, volume, pitch) {
                 if (actx.state !== 'running') {
                     if (actx.resume) actx.resume().catch(function () {});
@@ -1391,6 +2169,7 @@
                 g.gain.linearRampToValueAtTime(vol, t + 0.004);
                 src.connect(g);
                 g.connect(actx.destination);
+                tapGame(g);
                 liveSources++;
                 var counted = true;
                 function done() {
@@ -1547,7 +2326,8 @@
                 function volOf(r) {
                     if (!heard) return lvol;
                     var dx = r.x + 0.5 - lx, dy = r.y + 0.5 - ly, dz = r.z + 0.5 - lz;
-                    return Math.max(0, Math.min(1, lvol * (1 - Math.sqrt(dx * dx + dy * dy + dz * dz) / range())));
+                    var dk = typeof Module.mcVoiceDuck === 'number' && Module.mcVoiceDuck > 0 ? Math.min(1, Module.mcVoiceDuck) : 1;
+                    return Math.max(0, Math.min(1, dk * lvol * (1 - Math.sqrt(dx * dx + dy * dy + dz * dz) / range())));
                 }
                 function setVol(r, v) {
                     if (r.g) { if (Math.abs(r.g.gain.value - v) > 0.005) r.g.gain.value = v; }
@@ -1571,7 +2351,7 @@
                         a.src = list[(Math.random() * list.length) | 0];
                         var r = recs[k] = { a: a, x: x, y: y, z: z, name: name };
                         if (actx && actx.createMediaElementSource) {
-                            try { r.src = actx.createMediaElementSource(a); r.g = actx.createGain(); r.src.connect(r.g); r.g.connect(actx.destination); }
+                            try { r.src = actx.createMediaElementSource(a); r.g = actx.createGain(); r.src.connect(r.g); r.g.connect(actx.destination); if (Module.mcTapGame) Module.mcTapGame(r.g); }
                             catch (e) { r.src = r.g = null; }
                         }
                         setVol(r, volOf(r));
@@ -1602,16 +2382,40 @@
                 var want = Module.mcInWorld === 1 && vol > 0 && !document.hidden && tracks.length && !Module.mcKeepMyMusic;
                 if (music) {
                     if (!want) { music.pause(); }
-                    else { music.volume = vol; if (music.paused && !music.ended) music.play().catch(function () {}); }
+                    else { music.volume = vol * duckOf(); if (music.paused && !music.ended) music.play().catch(function () {}); }
                     if (music.ended) { music = null; nextAt = Date.now() + (10 + Math.random() * 10) * 60 * 1000; }
                     return;
                 }
                 if (want && Date.now() >= nextAt) {
                     music = new Audio(tracks[(Math.random() * tracks.length) | 0]);
-                    music.volume = vol;
+                    music.volume = vol * duckOf();
+                    tapMusic(music);
                     music.play().catch(function () { music = null; nextAt = Date.now() + 30000; });
                 }
             }, 1000);
+            var musicTapG = null;
+            function tapMusic(el) {
+                if (!actx || !Module.mcTapGame || !(el.captureStream || el.mozCaptureStream)) return;
+                el.addEventListener('playing', function once() {
+                    el.removeEventListener('playing', once);
+                    try {
+                        var st = el.captureStream ? el.captureStream() : el.mozCaptureStream();
+                        if (!st.getAudioTracks().length) return;
+                        var src = actx.createMediaStreamSource(st);
+                        musicTapG = actx.createGain(); musicTapG.gain.value = el.volume;
+                        src.connect(musicTapG); Module.mcTapGame(musicTapG);
+                        el.addEventListener('ended', function () { try { src.disconnect(); musicTapG.disconnect(); } catch (e) { } });
+                        el.addEventListener('pause', function () { if (musicTapG) musicTapG.gain.value = 0; });
+                    } catch (e) { }
+                });
+            }
+            function duckOf() { var d = Module.mcVoiceDuck; return typeof d === 'number' && d > 0 && d <= 1 ? d : 1; }
+            setInterval(function () {
+                if (!music || music.paused) return;
+                var vol = typeof Module.mcMusicVolume === 'number' ? Module.mcMusicVolume : 1, v = Math.max(0, Math.min(1, vol * duckOf()));
+                if (Math.abs(music.volume - v) > 0.004) music.volume = v;
+                if (musicTapG) musicTapG.gain.value = music.volume;
+            }, 50);
         })();
 
         (function () {
@@ -3561,6 +4365,7 @@
                                     gone();
                                     return;
                                 }
+                                if (u[0] === 253 && u[1] === 3) { try { if (Module.mcVoice) Module.mcVoice.hostRecv(id, u.subarray(2)); } catch (e) { } return; }
                                 if (u[0] === 253) { hostCtl(c, readCtl(u), id); return; }
                                 ev({ t: 'data', p: id, b: u });
                             });
@@ -3684,6 +4489,7 @@
                                 }
                                 return;
                             }
+                            if (net.state === 'in' && b[0] === 253 && b[1] === 3) { try { if (Module.mcVoice) Module.mcVoice.recv(b.subarray(2)); } catch (e) { } return; }
                             if (net.state === 'in' && b[0] === 253) {
                                 var hm = readCtl(b);
                                 if (hm && hm.json && hm.json.t === 'presence') {
@@ -3740,6 +4546,14 @@
             net.eachConn = function (fn) { conns.forEach(function (c, id) { if (c.open) fn(id); }); };
             net.sendDayCycle = function (on) { if (net.state === 'open') conns.forEach(function (c) { if (c.open) sendCtl(c, { t: 'daycycle', on: on ? 1 : 0 }); }); };
             net.sendCtlHost = function (obj) { if (server && server.open && net.state === 'in') sendCtl(server, obj); };
+            net.voiceTo = function (id, b) {
+                var c = (id === 1 && server) ? server : conns.get(id);
+                if (!c || !c.open) return;
+                var m = new Uint8Array(b.length + 2);
+                m[0] = 253; m[1] = 3; m.set(b, 2);
+                queueSend(c, m);
+            };
+            net.voicePeers = function () { var r = []; conns.forEach(function (c, id) { if (c.open) r.push(id); }); return r; };
             net.send = function (id, b) {
                 var c = (id === 1 && server) ? server : conns.get(id);
                 if (c && c.open) queueSend(c, b);
